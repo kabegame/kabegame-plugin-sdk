@@ -1,6 +1,6 @@
 {
   "name": "@kabegame/plugin-sdk",
-  "version": "4.7.2",
+  "version": "4.7.1",
   "type": "module",
   "description": "Kabegame JavaScript crawler plugin SDK",
   "license": "MIT",
