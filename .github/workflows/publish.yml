@@ -1,0 +1,363 @@
+name: Publish
+
+# Publishes @kabegame/plugin-sdk to npm when a push to main carries a package.json version that npm does
+# not have yet, then tags that commit v<version>. A push that keeps the version ends at the gate in seconds.
+#
+# The build installs @kabegame/types from npm at exactly the same version. So publish kabegame-types first
+# and push this repository after its Publish workflow has finished; in the other order the install step
+# fails instead of compiling against older types.
+#
+# Why the tag comes last: Kabegame's release workflow (kabegame/kabegame, .github/workflows/release.yml)
+# refuses to build until the commit its submodule points at carries the tag v<app version>. So a tag has
+# to mean "this exact commit is on npm", and it is pushed only after npm shows the version.
+#
+# Authentication is npm trusted publishing (OIDC, https://docs.npmjs.com/trusted-publishers): there is
+# no npm token in this repository. npm accepts the publish only from this repository and this workflow
+# file (publish.yml), as configured on npmjs.com under the package's Settings -> Trusted publishing,
+# with "npm publish" ticked under Allowed actions. Its requirements, all met below:
+#   - npm >= 11.5.1 and Node >= 22.14;
+#   - `id-token: write`;
+#   - a GitHub-hosted runner (self-hosted runners are not supported);
+#   - package.json `repository.url` matching this repository exactly (it is case-sensitive).
+# The repository and the package are public, so npm attaches provenance by itself; `--provenance` is
+# not passed.
+#
+# When a run fails, push a fix to main or re-run it. Before the publish nothing has happened, and the
+# gate starts over; after it, the gate finds the version on npm and only pushes the missing tag. A
+# version that reached npm can never be published again, so changing what was published means bumping
+# the version.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never cancel a run halfway: it may be between the publish and the tag
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # push the v<version> tag
+      id-token: write # npm trusted publishing
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          # Full history: the gate may have to tag an older commit (see "Decide whether to publish")
+          fetch-depth: 0
+
+      # No `registry-url`: it only writes an .npmrc for token authentication, which trusted publishing
+      # does not use (npm exchanges the OIDC token for a short-lived one by itself). No cache either:
+      # npm advises against caching in release builds.
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Check npm
+        run: |
+          set -euo pipefail
+          need=11.5.1
+          older_than_need() { [ "$(printf '%s\n%s\n' "$need" "$1" | sort -V | head -1)" != "$need" ]; }
+          have=$(npm --version)
+          if older_than_need "$have"; then
+            echo "npm $have is older than $need, the first version with trusted publishing - upgrading"
+            npm install -g "npm@^$need"
+            have=$(npm --version)
+            if older_than_need "$have"; then
+              echo "::error::npm is still $have after the upgrade; trusted publishing needs $need or later"
+              exit 1
+            fi
+          fi
+          echo "node $(node --version), npm $have"
+
+      # For the annotated tag
+      - name: Configure the git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # Publish when npm does not have the version yet. When it does but the tag is missing, an earlier
+      # run published and then failed to push the tag: push it now, then stop.
+      - name: Decide whether to publish
+        id: gate
+        run: |
+          set -euo pipefail
+          name=$(node -p 'require("./package.json").name')
+          version=$(node -p 'require("./package.json").version')
+          tag="v$version"
+          echo "package.json: $name $version"
+          {
+            echo "name=$name"
+            echo "version=$version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::this workflow publishes only from main, not $GITHUB_REF"
+            exit 1
+          fi
+          # The version follows the Kabegame app (deno task set-version in kabegame/kabegame), always x.y.z.
+          # A prerelease would need an npm dist-tag other than latest, which this workflow does not set.
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::package.json version '$version' is not x.y.z"
+            exit 1
+          fi
+
+          # The package already exists on npm (trusted publishing is configured on an existing package),
+          # so any failure here is the registry or the network, never "not published yet".
+          if ! npm view "$name" versions dist-tags --json > "$RUNNER_TEMP/packument.json"; then
+            echo "::error::cannot read $name from the npm registry (see the npm error above); re-run the job"
+            exit 1
+          fi
+          published=$(node -p '[].concat(require(process.argv[1]).versions ?? []).includes(process.argv[2])' \
+            "$RUNNER_TEMP/packument.json" "$version")
+          latest=$(node -p 'require(process.argv[1])["dist-tags"]?.latest ?? ""' "$RUNNER_TEMP/packument.json")
+          echo "npm: latest is ${latest:-<none>}, $version published: $published"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+
+          # An annotated tag takes two lines in ls-remote; the one ending in ^{} is the commit it points to.
+          # (A pattern argument would drop that line, so filter the full list.)
+          tag_commit=$(git ls-remote --tags origin | awk -v ref="refs/tags/$tag" '
+            $2 == ref "^{}" { peeled = $1 } $2 == ref { direct = $1 }
+            END { print (peeled != "" ? peeled : direct) }')
+          echo "origin: $tag -> ${tag_commit:-<no such tag>}"
+
+          if [ "$published" != true ]; then
+            # The tag would go on this commit after the publish; a tag elsewhere would be left lying
+            if [ -n "$tag_commit" ] && [ "$tag_commit" != "$GITHUB_SHA" ]; then
+              echo "::error::$tag already exists and points to $tag_commit, not to this commit ($GITHUB_SHA), while $name $version is not on npm. If that tag is stale, delete it (git push origin :refs/tags/$tag) and re-run; otherwise bump the version"
+              exit 1
+            fi
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "publish=false" >> "$GITHUB_OUTPUT"
+          if [ -n "$tag_commit" ]; then
+            echo "$name $version is on npm and tagged $tag ($tag_commit) - nothing to do"
+            exit 0
+          fi
+
+          # Published but not tagged. Tag the commit npm says the version was built from, not HEAD: main may
+          # have moved on since. That commit is in the version's provenance (SLSA v1, written by npm when this
+          # workflow published).
+          echo "$name $version is on npm but $tag is missing - tagging the commit it was published from"
+          att_url=$(npm view "$name@$version" dist.attestations.url)
+          if [ -z "$att_url" ]; then
+            echo "::error::$name $version is on npm without provenance (published by hand?), so the commit it came from is unknown. Tag it yourself: git tag -a $tag -m $tag <commit> && git push origin $tag"
+            exit 1
+          fi
+          curl -fsSL --retry 3 "$att_url" -o "$RUNNER_TEMP/attestations.json"
+          cat > "$RUNNER_TEMP/provenance-commit.js" <<'EOF'
+          const [file, repo] = process.argv.slice(2);
+          const { attestations } = require(file);
+          const slsa = attestations.find((a) => a.predicateType === "https://slsa.dev/provenance/v1");
+          if (!slsa) throw new Error("no SLSA provenance among the attestations");
+          const statement = JSON.parse(Buffer.from(slsa.bundle.dsseEnvelope.payload, "base64").toString("utf8"));
+          const { externalParameters, resolvedDependencies } = statement.predicate.buildDefinition;
+          const from = externalParameters.workflow.repository;
+          if (from.toLowerCase() !== repo.toLowerCase()) throw new Error(`published from ${from}, not ${repo}`);
+          console.log(resolvedDependencies[0].digest.gitCommit);
+          EOF
+          if ! commit=$(node "$RUNNER_TEMP/provenance-commit.js" "$RUNNER_TEMP/attestations.json" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"); then
+            echo "::error::cannot read the source commit from the provenance of $name $version ($att_url, error above). Tag it yourself: git tag -a $tag -m $tag <commit> && git push origin $tag"
+            exit 1
+          fi
+          if ! git cat-file -e "$commit^{commit}" 2>/dev/null; then
+            echo "::error::the provenance of $name $version names commit $commit, which is not in this repository"
+            exit 1
+          fi
+          git tag -a "$tag" -m "$tag" "$commit"
+          git push origin "refs/tags/$tag"
+          echo "tagged $commit as $tag"
+
+      - name: Check the version is newer than latest
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          version="${{ steps.gate.outputs.version }}"
+          latest="${{ steps.gate.outputs.latest }}"
+          if [ -z "$latest" ]; then
+            echo "npm has no latest dist-tag - nothing to compare with"
+            exit 0
+          fi
+          if [ "$(printf '%s\n%s\n' "$latest" "$version" | sort -V | tail -1)" != "$version" ]; then
+            echo "::error::$version is not newer than $latest, the latest version on npm; set a higher version in package.json"
+            exit 1
+          fi
+          echo "$version > $latest"
+
+      # @kabegame/types is installed at exactly this version, whatever the devDependencies range says: the
+      # range in package.json is not bumped per release, because Kabegame's deno.lock records it and would go
+      # stale with every bump. --no-save leaves package.json alone.
+      - name: Install dependencies
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          version="${{ steps.gate.outputs.version }}"
+          # --ignore-scripts: dependencies run nothing in a job that can publish
+          if ! npm install --no-save --no-package-lock --no-audit --no-fund --ignore-scripts "@kabegame/types@$version"; then
+            echo "::error::npm install failed (error above). If npm has no @kabegame/types $version (ETARGET / 404): publish kabegame-types $version first (push its version commit to its main and wait for its Publish workflow), then re-run this workflow"
+            exit 1
+          fi
+          # Read the file directly: the package's exports do not expose ./package.json
+          installed=$(node -p 'require("./node_modules/@kabegame/types/package.json").version')
+          if [ "$installed" != "$version" ]; then
+            echo "::error::node_modules has @kabegame/types $installed, expected $version"
+            exit 1
+          fi
+          echo "@kabegame/types $installed from npm"
+          ./node_modules/.bin/tsc --version
+
+      - name: Build
+        if: steps.gate.outputs.publish == 'true'
+        run: npm run build
+
+      # test-d/smoke.ts uses the SDK the way a plugin does and holds @ts-expect-error cases, so a type that
+      # got looser fails here too. The config extends tsconfig.json (same options as the build) and lives in
+      # the workspace so that compilerOptions.types resolves from node_modules; "files" in package.json
+      # keeps it out of the package.
+      - name: Type-check test-d/smoke.ts
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          cat > tsconfig.smoke.json <<'EOF'
+          {
+            "extends": "./tsconfig.json",
+            "compilerOptions": {
+              "noEmit": true,
+              "rootDir": ".",
+              "resolveJsonModule": true,
+              "declaration": false,
+              "declarationMap": false,
+              "sourceMap": false
+            },
+            "include": ["test-d/**/*.ts"]
+          }
+          EOF
+          ./node_modules/.bin/tsc -p tsconfig.smoke.json
+
+      # The tarball checked here is the one that gets published
+      - name: Pack and check the contents
+        id: pack
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/pack"
+          npm pack --pack-destination "$RUNNER_TEMP/pack"
+          tarballs=("$RUNNER_TEMP"/pack/*.tgz)
+          if [ "${#tarballs[@]}" -ne 1 ] || [ ! -f "${tarballs[0]}" ]; then
+            echo "::error::npm pack did not produce exactly one tarball: ${tarballs[*]}"
+            exit 1
+          fi
+          tarball=${tarballs[0]}
+          node - "$tarball" "${{ steps.gate.outputs.name }}" "${{ steps.gate.outputs.version }}" <<'EOF'
+          const { execFileSync } = require("node:child_process");
+          const [tarball, name, version] = process.argv.slice(2);
+          const files = execFileSync("tar", ["-tzf", tarball], { encoding: "utf8" })
+            .split("\n")
+            .filter((f) => f && !f.endsWith("/"))
+            .map((f) => f.replace(/^package\//, ""));
+          const pkg = JSON.parse(execFileSync("tar", ["-xzOf", tarball, "package/package.json"], { encoding: "utf8" }));
+          console.log(`${files.length} files:\n  ${files.join("\n  ")}`);
+
+          const errors = [];
+          if (pkg.name !== name || pkg.version !== version) {
+            errors.push(`the tarball is ${pkg.name} ${pkg.version}, expected ${name} ${version}`);
+          }
+          // Every file that main / types / exports point to must be in the package
+          const targets = [];
+          for (const key of ["main", "module", "types", "typings"]) {
+            if (typeof pkg[key] === "string") targets.push([key, pkg[key]]);
+          }
+          const walk = (value, where) => {
+            if (typeof value === "string") targets.push([where, value]);
+            else if (value && typeof value === "object") {
+              for (const [k, v] of Object.entries(value)) walk(v, `${where}[${JSON.stringify(k)}]`);
+            }
+          };
+          walk(pkg.exports, "exports");
+          for (const [where, target] of targets) {
+            const path = target.replace(/^\.\//, "");
+            const re = new RegExp(`^${path.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".+")}$`);
+            if (!files.some((f) => re.test(f))) errors.push(`${where} -> ${target} is not in the package`);
+          }
+          for (const f of files) {
+            if (/^(src|test-d)\//.test(f) || /(^|\/)node_modules\//.test(f)) errors.push(`${f} must not be in the package`);
+          }
+          if (!files.includes("README.md")) errors.push("README.md is missing from the package");
+
+          for (const e of errors) console.log(`::error::${e} (fix "files" / "exports" in package.json)`);
+          if (errors.length) process.exit(1);
+          console.log(`ok: ${targets.length} entry points present, no sources, README.md included`);
+          EOF
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+
+      # --loglevel verbose: npm logs its OIDC token exchange only at verbose level. A rejected exchange
+      # (trusted publisher not configured, or a field that does not match) is otherwise silent and shows up
+      # as a misleading ENEEDAUTH / 404; look for the "npm verbose oidc" lines.
+      - name: Publish to npm
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          npm publish "${{ steps.pack.outputs.tarball }}" --loglevel verbose
+
+      # The registry can take a moment to serve a new version
+      - name: Confirm the version is on npm
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          spec="${{ steps.gate.outputs.name }}@${{ steps.gate.outputs.version }}"
+          for attempt in $(seq 1 20); do
+            if [ "$(npm view "$spec" version --prefer-online 2>/dev/null || true)" = "${{ steps.gate.outputs.version }}" ]; then
+              echo "$spec is on npm"
+              provenance=$(npm view "$spec" dist.attestations.provenance.predicateType --prefer-online || true)
+              if [ -n "$provenance" ]; then
+                echo "provenance: $provenance"
+              else
+                # Not fatal (the version is out), but a later run could not tell which commit to tag
+                echo "::warning::$spec has no provenance; check that the repository is public"
+              fi
+              exit 0
+            fi
+            echo "attempt $attempt: $spec is not visible yet"
+            sleep 15
+          done
+          echo "::error::$spec was published but is still not visible on npm after 5 minutes; re-run the job: the gate will find it and push the tag"
+          exit 1
+
+      - name: Create and push the tag
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          tag="${{ steps.gate.outputs.tag }}"
+          # The gate allowed an existing tag only on this commit
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "$tag already exists on origin - nothing to do"
+            exit 0
+          fi
+          git tag -a "$tag" -m "$tag" "$GITHUB_SHA"
+          git push origin "refs/tags/$tag"
+          echo "tagged $GITHUB_SHA as $tag"
+
+      - name: Summary
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          {
+            echo "## ${{ steps.gate.outputs.name }} ${{ steps.gate.outputs.version }} published"
+            echo ""
+            echo "- npm: https://www.npmjs.com/package/${{ steps.gate.outputs.name }}/v/${{ steps.gate.outputs.version }}"
+            echo "- tag \`${{ steps.gate.outputs.tag }}\` created at \`${{ github.sha }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

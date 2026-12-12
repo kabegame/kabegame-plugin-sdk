@@ -155,6 +155,18 @@ export const crawl = (async (common) => {
 - Metadata cannot be set: Kabegame stores the wallpaper's `project.json` as its metadata. Only the
   post URL and labels can be passed through `downloadOptions`.
 
+## Publishing
+
+The version follows Kabegame's and is set by `deno task set-version` in the Kabegame repository.
+Pushing to `main` runs `.github/workflows/publish.yml`. When npm does not have the `package.json`
+version yet, it builds the SDK, type-checks `test-d/smoke.ts`, checks the packed files, publishes the
+package with npm trusted publishing (no npm token is stored here; provenance is attached), and then
+tags the commit `v<version>`. Kabegame's release looks for that tag. A push that keeps the version
+does nothing.
+
+The build installs `@kabegame/types` of exactly the same version from npm, so push this repository
+only after that version of `@kabegame/types` is published.
+
 ## Links
 
 - Kabegame: https://github.com/kabegame/kabegame
